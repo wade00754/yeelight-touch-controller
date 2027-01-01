@@ -8,6 +8,9 @@
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
 #include <esp_timer.h>
 #include <lvgl.h>
 
@@ -23,6 +26,7 @@ constexpr uint16_t kScreenWidth = 240;
 constexpr uint16_t kScreenHeight = 240;
 constexpr uint32_t kLvglTickPeriodMs = 2;
 constexpr uint8_t kTouchIrqPin = 5;
+constexpr uint8_t kTouchResetPin = 13;
 constexpr uint8_t kBatteryAdcPin = 1;
 constexpr uint32_t kBatteryDividerRatio = 3;  // 200K / 100K from the battery to GPIO1.
 constexpr uint8_t kDisplaySleepInCommand = 0x10;
@@ -35,6 +39,13 @@ constexpr uint32_t kLightReconnectIntervalMs = 1500;
 constexpr int32_t kLightConnectTimeoutMs = 300;
 constexpr uint32_t kBrightnessCommandIntervalMs = 100;
 
+// Power saving. 0 disables idle deep sleep so every tap responds immediately.
+// For example, 10UL * 60UL * 1000UL sleeps after 10 minutes but adds several seconds to the next tap.
+constexpr uint32_t kDeepSleepTimeoutMs = 0;
+constexpr uint32_t kActiveCpuMhz = 240;
+constexpr uint32_t kIdleCpuMhz = 80;  // Lowest frequency supported while Wi-Fi is running.
+constexpr uint32_t kIdleWifiReconnectIntervalMs = 30000;
+constexpr uint64_t kCriticalRecheckUs = 5ULL * 60ULL * 1000000ULL;
 constexpr uint32_t kBatterySampleIntervalMs = 1000;
 constexpr int8_t kWeakWifiRssi = -75;
 constexpr int16_t kBatteryFillWidth = 22;
@@ -47,7 +58,7 @@ struct LightState {
 };
 
 TFT_eSPI display(kScreenWidth, kScreenHeight);
-CST816S touch(6, 7, 13, kTouchIrqPin);  // SDA, SCL, RST, IRQ
+CST816S touch(6, 7, kTouchResetPin, kTouchIrqPin);  // SDA, SCL, RST, IRQ
 
 lv_disp_draw_buf_t drawBuffer;
 lv_color_t pixelBuffer[kScreenWidth * kScreenHeight / 10];
@@ -65,6 +76,11 @@ bool powerCommandPending = false;
 bool brightnessCommandPending = false;
 BatteryMonitor battery;
 uint32_t lastBatterySampleMs = 0;
+
+// Retained during deep sleep.
+RTC_DATA_ATTR bool savedLightPower = false;
+RTC_DATA_ATTR uint8_t savedLightBrightness = 50;
+RTC_DATA_ATTR bool batteryWasCritical = false;
 
 lv_obj_t *brightnessFill = nullptr;
 lv_obj_t *brightnessLabel = nullptr;
@@ -225,8 +241,9 @@ void serviceWiFi() {
 
   lightClient.stop();
   const uint32_t now = millis();
+  const uint32_t interval = screenAwake ? kWifiReconnectIntervalMs : kIdleWifiReconnectIntervalMs;
   if (lastWifiReconnectAttemptMs != 0 &&
-      static_cast<uint32_t>(now - lastWifiReconnectAttemptMs) < kWifiReconnectIntervalMs) {
+      static_cast<uint32_t>(now - lastWifiReconnectAttemptMs) < interval) {
     return;
   }
 
@@ -346,6 +363,8 @@ void setScreenAwake(bool awake) {
 
 void wakeScreen() {
   const uint16_t unloadedMv = readSteadyBatteryMillivolts();
+  setCpuFrequencyMhz(kActiveCpuMhz);
+  WiFi.setSleep(WIFI_PS_MIN_MODEM);
   display.writecommand(kDisplaySleepOutCommand);
   delay(120);
   display.writecommand(kDisplayOnCommand);
@@ -354,7 +373,7 @@ void wakeScreen() {
   battery.reportLoadSag(unloadedMv - readSteadyBatteryMillivolts());
   renderStatus();
   lv_obj_invalidate(lv_scr_act());
-  Serial.println("[POWER] Screen awake; Wi-Fi remained connected");
+  Serial.println("[POWER] Screen awake");
 }
 
 void turnOffScreen() {
@@ -368,7 +387,9 @@ void turnOffScreen() {
   display.writecommand(kDisplayOffCommand);
   display.writecommand(kDisplaySleepInCommand);
   delay(5);
-  Serial.println("[POWER] Screen off; ESP32, Wi-Fi and Yeelight connection remain active");
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  setCpuFrequencyMhz(kIdleCpuMhz);
+  Serial.println("[POWER] Screen off; CPU slowed and Wi-Fi modem sleep enabled");
 }
 
 uint16_t readBatteryMillivolts() {
@@ -393,6 +414,70 @@ uint16_t readSteadyBatteryMillivolts() {
   return readings[kReadings / 2];
 }
 
+// Keeps the backlight off and both controllers out of reset while the ESP32 is in deep sleep.
+void holdPinsForDeepSleep() {
+  gpio_hold_en(static_cast<gpio_num_t>(TFT_BL));
+  gpio_hold_en(static_cast<gpio_num_t>(TFT_RST));
+  gpio_hold_en(static_cast<gpio_num_t>(kTouchResetPin));
+}
+
+void releaseDeepSleepPins() {
+  // Drive each pin to its held level first so releasing the hold causes no glitch.
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, !TFT_BACKLIGHT_ON);
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, HIGH);
+  pinMode(kTouchResetPin, OUTPUT);
+  digitalWrite(kTouchResetPin, HIGH);
+  gpio_hold_dis(static_cast<gpio_num_t>(TFT_BL));
+  gpio_hold_dis(static_cast<gpio_num_t>(TFT_RST));
+  gpio_hold_dis(static_cast<gpio_num_t>(kTouchResetPin));
+  rtc_gpio_deinit(static_cast<gpio_num_t>(kTouchIrqPin));
+}
+
+// Does not return. The next touch restarts the sketch from setup().
+void startDeepSleep(bool batteryCritical) {
+  batteryWasCritical = batteryCritical;
+  const gpio_num_t touchIrq = static_cast<gpio_num_t>(kTouchIrqPin);
+  rtc_gpio_pullup_en(touchIrq);
+  rtc_gpio_pulldown_dis(touchIrq);
+  esp_sleep_enable_ext0_wakeup(touchIrq, 0);
+  if (batteryCritical) {
+    // Recheck periodically so the controller recovers by itself after being charged.
+    esp_sleep_enable_timer_wakeup(kCriticalRecheckUs);
+  }
+  Serial.printf("[POWER] Deep sleep%s\n", batteryCritical ? " (battery critical)" : "");
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
+void shutDown(bool batteryCritical) {
+  if (screenAwake) {
+    setScreenAwake(false);
+    display.writecommand(kDisplayOffCommand);
+    display.writecommand(kDisplaySleepInCommand);
+    delay(5);
+  }
+  savedLightPower = lightState.power;
+  savedLightBrightness = lightState.brightness;
+  lightClient.stop();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  holdPinsForDeepSleep();
+  startDeepSleep(batteryCritical);
+}
+
+void showCriticalBatteryAndShutDown() {
+  if (!screenAwake) {
+    wakeScreen();
+  }
+  lv_label_set_text(warningLabel, LV_SYMBOL_BATTERY_EMPTY " Charge now");
+  lv_obj_clear_flag(warningLabel, LV_OBJ_FLAG_HIDDEN);
+  lv_refr_now(nullptr);
+  delay(2000);
+  shutDown(true);
+}
+
 void servicePower() {
   const uint32_t now = millis();
   if (static_cast<uint32_t>(now - lastBatterySampleMs) >= kBatterySampleIntervalMs) {
@@ -406,10 +491,19 @@ void servicePower() {
     if (screenAwake) {
       renderStatus();
     }
+    if (battery.critical()) {
+      showCriticalBatteryAndShutDown();
+    }
   }
 
-  if (screenAwake && static_cast<uint32_t>(millis() - lastInteractionMs) >= kScreenTimeoutMs) {
-    turnOffScreen();
+  const uint32_t idleMs = millis() - lastInteractionMs;
+  if (screenAwake) {
+    if (idleMs >= kScreenTimeoutMs) {
+      turnOffScreen();
+    }
+  } else if (kDeepSleepTimeoutMs > 0 && idleMs >= kDeepSleepTimeoutMs && battery.present() &&
+             !battery.externalPower() && digitalRead(kTouchIrqPin) == HIGH) {
+    shutDown(false);
   }
 }
 
@@ -691,15 +785,27 @@ void setup() {
   Serial.println();
   Serial.println("ESP32-S3 Yeelight LAN Controller");
 
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  const bool wokeByTouch = wakeCause == ESP_SLEEP_WAKEUP_EXT0;
   const uint16_t batteryMv = readBatteryMillivolts();
+  const uint16_t minimumMv =
+      batteryWasCritical ? BatteryMonitor::kRecoveredMv : BatteryMonitor::kCriticalMv;
+  const bool batteryCritical = batteryMv >= BatteryMonitor::kAbsentMv && batteryMv <= minimumMv;
   Serial.printf("[BATTERY] %u mV at startup\n", batteryMv);
+  if (batteryCritical && wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+    startDeepSleep(true);  // Still discharged; the display pins are still held.
+  }
+
+  releaseDeepSleepPins();
   battery.update(batteryMv, millis());
+  if (wokeByTouch) {
+    lightState = {savedLightPower, savedLightBrightness};
+  }
 
   lv_init();
 
   display.begin();
   display.setRotation(0);
-  pinMode(TFT_BL, OUTPUT);
   touch.begin();
 
   initializeLvglDrivers();
@@ -708,8 +814,17 @@ void setup() {
   lv_refr_now(nullptr);  // Show the UI before the blocking Wi-Fi connection.
   setScreenAwake(true);
 
+  if (batteryCritical) {
+    showCriticalBatteryAndShutDown();
+  }
+  batteryWasCritical = false;
+
   connectToWiFi();
   syncLightStateFromBulb();
+  if (wokeByTouch) {
+    // As with waking the display, the tap that ends deep sleep also toggles the light.
+    setLightPower(!lightState.power);
+  }
   // Readings before Wi-Fi starts can be about 50 mV high, which would look like a voltage drop later.
   battery = BatteryMonitor();
   battery.update(readSteadyBatteryMillivolts(), millis());
@@ -727,5 +842,5 @@ void loop() {
   serviceLightControl();
   servicePower();
 
-  delay(5);
+  delay(screenAwake ? 5 : 20);
 }

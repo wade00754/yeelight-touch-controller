@@ -8,10 +8,10 @@ An Arduino project that controls a Yeelight on the local network using the circu
 - Swipe up to increase brightness or down to decrease it, from 1% to 100%. A vertical displacement of at least 24 pixels, no smaller than the horizontal displacement, starts a brightness gesture. Brightness changes by 1% per 2 pixels relative to the gesture's starting position.
 - A yellow fill and percentage indicate brightness. When off, the screen shows `OFF` and preserves the brightness level as a dark amber fill. Swiping while off does not adjust brightness.
 - After 5 seconds without touch input, the backlight turns off and the LCD enters sleep. A wake-up tap also toggles the light.
-- A status bar shows Wi-Fi state, battery percentage, and estimated charging state. See [Battery](#battery).
-- The ESP32, touch input, and Wi-Fi continue running. This is display sleep, not ESP32 Light Sleep or Deep Sleep. Turning off the display does not turn off the light.
+- A status bar shows Wi-Fi state, battery percentage, and estimated charging state. See [Battery and power saving](#battery-and-power-saving).
+- Turning off the display or entering deep sleep does not turn off the light.
 
-## Battery
+## Battery and power saving
 
 ### Status bar
 
@@ -40,6 +40,17 @@ An Arduino project that controls a Yeelight on the local network using the circu
 - Reduces charge current when the chip reaches 85 °C and shuts down at 150 °C. This is the chip's temperature, not the battery's.
 
 The datasheet does not mention a charge safety timer or battery temperature sensing. On an unmodified board no GPIO controls the charger, so the firmware only shows the warnings above while the display is on. Use a 3.7 V (4.2 V maximum) lithium battery with a built-in protection board. The schematic sets the charge current to about **1 A**, so check that the battery is rated to accept it.
+
+### Power saving
+
+| State | Behavior |
+| --- | --- |
+| Display on | 240 MHz CPU, minimum Wi-Fi modem sleep |
+| Display off | 80 MHz CPU, maximum Wi-Fi modem sleep, reconnection every 30 seconds |
+| Optional idle deep sleep, on battery (disabled by default) | Wi-Fi is off. A tap restarts the board, reconnects, and then toggles the light, which takes several seconds |
+| 3.30 V or below, on battery | Shows `Charge now`, then enters deep sleep to limit over-discharge. Checks every 5 minutes and resumes above 3.50 V |
+
+Idle deep sleep is disabled by default so that taps respond immediately. To extend battery life, set `kDeepSleepTimeoutMs` in the sketch to a delay in milliseconds, such as `10UL * 60UL * 1000UL`. Idle deep sleep does not run while external power is detected or no battery is present. Because detection is an estimate, the board can still enter deep sleep with USB connected. The low-battery shutdown is always active. Battery thresholds are in `BatteryMonitor.h`.
 
 ## Hardware
 
@@ -219,7 +230,7 @@ Normal command responses and light notifications are printed to Serial Monitor b
 
 | File | Purpose |
 | --- | --- |
-| `yeelight-touch-controller.ino` | LVGL UI, gestures, status bar, Wi-Fi, and light control |
+| `yeelight-touch-controller.ino` | LVGL UI, gestures, status bar, power saving, Wi-Fi, and light control |
 | `BatteryMonitor.h` / `BatteryMonitor.cpp` | Battery percentage, charging estimate, and alarm thresholds |
 | `CST816S.h` / `CST816S.cpp` | Bundled touch driver |
 | `secrets.example.h` | Configuration template with example IP and default preferences |
