@@ -37,6 +37,9 @@ constexpr uint32_t kWifiConnectTimeoutMs = 10000;
 constexpr uint32_t kWifiReconnectIntervalMs = 5000;
 constexpr uint32_t kLightReconnectIntervalMs = 1500;
 constexpr int32_t kLightConnectTimeoutMs = 300;
+constexpr int32_t kPatientLightConnectTimeoutMs = 1000;  // Used when no touch input is waiting.
+constexpr uint32_t kLightSyncRetryIntervalMs = 2000;
+constexpr uint32_t kIdleLightSyncRetryIntervalMs = 30000;
 constexpr uint32_t kBrightnessCommandIntervalMs = 100;
 
 // Power saving. 0 disables idle deep sleep so every tap responds immediately.
@@ -72,6 +75,8 @@ uint32_t nextCommandId = 1;
 uint32_t lastWifiReconnectAttemptMs = 0;
 uint32_t lastLightConnectAttemptMs = 0;
 uint32_t lastBrightnessCommandMs = 0;
+uint32_t lastLightSyncAttemptMs = 0;
+bool lightStateSynced = false;
 bool powerCommandPending = false;
 bool brightnessCommandPending = false;
 BatteryMonitor battery;
@@ -178,7 +183,7 @@ void setLightBrightness(uint8_t brightness) {
   brightnessCommandPending = true;
 }
 
-bool ensureLightConnection() {
+bool ensureLightConnection(int32_t timeoutMs = kLightConnectTimeoutMs) {
   if (WiFi.status() != WL_CONNECTED) {
     return false;
   }
@@ -196,7 +201,7 @@ bool ensureLightConnection() {
   lastLightConnectAttemptMs = now;
   lightClient.stop();
   lightClient.setTimeout(200);
-  if (!lightClient.connect(kLightIp, kYeelightPort, kLightConnectTimeoutMs)) {
+  if (!lightClient.connect(kLightIp, kYeelightPort, timeoutMs)) {
     Serial.printf("[LIGHT] Cannot connect to %s:%u\n", kLightIp.toString().c_str(), kYeelightPort);
     return false;
   }
@@ -278,7 +283,11 @@ void connectToWiFi() {
   }
 }
 
-bool syncLightStateFromBulb() {
+bool syncLightStateFromBulb(int32_t connectTimeoutMs) {
+  lastLightSyncAttemptMs = millis();
+  if (!ensureLightConnection(connectTimeoutMs)) {
+    return false;
+  }
   const int32_t commandId = sendYeelightCommand("get_prop", "[\"power\",\"bright\"]");
   if (commandId < 0) {
     return false;
@@ -315,6 +324,7 @@ bool syncLightStateFromBulb() {
     lightState.brightness = constrain(response.substring(brightnessStart, brightnessEnd).toInt(), 1, 100);
     Serial.printf("[LIGHT] Synced state: %s, %u%%\n",
                   lightState.power ? "ON" : "OFF", lightState.brightness);
+    lightStateSynced = true;
     return true;
   }
 
@@ -323,9 +333,35 @@ bool syncLightStateFromBulb() {
   return false;
 }
 
+// Retries the startup query until it succeeds. User commands and active touches take priority
+// because the query briefly blocks the main loop.
+void serviceLightSync() {
+  if (lightStateSynced || powerCommandPending || brightnessCommandPending || touchGesture.active ||
+      digitalRead(kTouchIrqPin) == LOW || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  const uint32_t interval = screenAwake ? kLightSyncRetryIntervalMs : kIdleLightSyncRetryIntervalMs;
+  if (static_cast<uint32_t>(millis() - lastLightSyncAttemptMs) < interval) {
+    return;
+  }
+
+  // Maximum modem sleep delays replies too much for a reliable connection, so ease it during the query.
+  if (!screenAwake) {
+    WiFi.setSleep(WIFI_PS_MIN_MODEM);
+  }
+  if (syncLightStateFromBulb(screenAwake ? kLightConnectTimeoutMs : kPatientLightConnectTimeoutMs)) {
+    renderLightState();
+  }
+  if (!screenAwake) {
+    WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  }
+}
+
 void serviceLightControl() {
   serviceWiFi();
   drainLightResponses();
+  serviceLightSync();
 
   if (powerCommandPending) {
     const String params = String("[\"") + (lightState.power ? "on" : "off") +
@@ -820,7 +856,7 @@ void setup() {
   batteryWasCritical = false;
 
   connectToWiFi();
-  syncLightStateFromBulb();
+  syncLightStateFromBulb(kPatientLightConnectTimeoutMs);
   if (wokeByTouch) {
     // As with waking the display, the tap that ends deep sleep also toggles the light.
     setLightPower(!lightState.power);

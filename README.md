@@ -220,11 +220,11 @@ See the [Arduino CLI getting started guide](https://docs.arduino.cc/arduino-cli/
 
 ## Connection behavior and limitations
 
-At startup, the sketch attempts one `get_prop` request for `power` and `bright` if a connection can be established. If it fails, the local UI starts at off and 50% brightness; these fallback values are not automatically sent to the light. Touch input updates the local UI first, then queues a `set_power` or `set_bright` command. Brightness commands are spaced at least 100 ms apart.
+At startup, the sketch sends a `get_prop` request for `power` and `bright`. If it fails, the local UI starts at off and 50% brightness, and the request is retried every 2 seconds while the display is on or every 30 seconds while it is off, until it succeeds. The fallback values are not automatically sent to the light. Touch input updates the local UI first, then queues a `set_power` or `set_bright` command. Brightness commands are spaced at least 100 ms apart.
 
 Wi-Fi reconnects after a disconnect. A TCP connection is established when a command needs to be sent, with connection attempts spaced at least 1.5 seconds apart. While disconnected, the sketch retains the latest pending state rather than a history of every gesture. Sending an off command clears pending brightness changes. State is held in RAM; rebooting triggers a new startup query.
 
-Normal command responses and light notifications are printed to Serial Monitor but are not continuously parsed to update the UI. Reconnecting does not automatically repeat `get_prop`. Changes made through another app may therefore leave the display out of sync, and a local UI update is not confirmation that the light executed a command. There is no automatic device discovery, Wi-Fi provisioning page, or cloud integration.
+Normal command responses and light notifications are printed to Serial Monitor but are not continuously parsed to update the UI. After the first successful query, reconnecting does not repeat `get_prop`. Changes made through another app may therefore leave the display out of sync, and a local UI update is not confirmation that the light executed a command. There is no automatic device discovery, Wi-Fi provisioning page, or cloud integration.
 
 ## Project files
 
