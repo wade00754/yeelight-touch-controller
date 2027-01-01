@@ -23,6 +23,9 @@ class BatteryMonitor {
   static constexpr uint16_t kChargeEndMv = 4080;  // A drop from above this may be a finished charge.
   static constexpr uint32_t kFullHoldMs = 30UL * 60UL * 1000UL;
   static constexpr uint8_t kAlarmSamples = 10;
+  static constexpr uint16_t kChargeRiseMv = 100;  // Voltage added by the charge current.
+  static constexpr uint32_t kPercentDropIntervalMs = 60UL * 1000UL;
+  static constexpr uint32_t kPercentRiseIntervalMs = 15UL * 1000UL;
 
   // Call at a steady interval (about once per second) with the battery voltage.
   void update(uint16_t millivolts, uint32_t nowMs);
@@ -37,10 +40,14 @@ class BatteryMonitor {
   bool critical() const { return criticalSamples_ >= kAlarmSamples; }
   bool overVoltage() const { return overVoltageSamples_ >= kAlarmSamples; }
   uint16_t millivolts() const { return millivolts_; }
-  uint8_t percent() const;
+
+  // Steady value for display: only falls on battery and only rises on external power.
+  uint8_t percent() const { return full() ? 100 : shownPercent_; }
 
  private:
   void setExternalPower(bool connected);
+  void updatePercent(uint32_t nowMs, bool reset);
+  uint8_t estimatePercent() const;
 
   uint16_t millivolts_ = 0;
   uint16_t extremeMv_ = 0;  // Highest voltage on external power, lowest voltage on battery.
@@ -49,6 +56,10 @@ class BatteryMonitor {
   bool holdingFull_ = false;
   bool chargeEnded_ = false;
   bool mayHaveEndedCharge_ = false;
+  bool charging_ = false;       // Confirmed by a voltage rise, not only by load sag.
+  uint32_t slowMvX16_ = 0;      // Heavily smoothed voltage in 1/16 mV.
+  uint8_t shownPercent_ = 0;
+  uint32_t percentChangedMs_ = 0;
   uint32_t fullSinceMs_ = 0;
   uint8_t criticalSamples_ = 0;
   uint8_t overVoltageSamples_ = 0;

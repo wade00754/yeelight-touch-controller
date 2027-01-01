@@ -33,6 +33,7 @@ void BatteryMonitor::setExternalPower(bool connected) {
   holdingFull_ = false;
   chargeEnded_ = false;
   mayHaveEndedCharge_ = false;
+  charging_ = false;
 }
 
 void BatteryMonitor::reportLoadSag(int16_t sagMillivolts) {
@@ -61,7 +62,8 @@ void BatteryMonitor::update(uint16_t millivolts, uint32_t nowMs) {
     return;
   }
 
-  if (!present()) {
+  const bool firstReading = !present();
+  if (firstReading) {
     millivolts_ = millivolts;
     setExternalPower(false);
   } else {
@@ -82,6 +84,7 @@ void BatteryMonitor::update(uint16_t millivolts, uint32_t nowMs) {
     }
   } else if (millivolts_ >= kOnChargerMv || millivolts_ >= extremeMv_ + kRiseMv) {
     setExternalPower(true);
+    charging_ = true;
   } else if (millivolts_ < extremeMv_) {
     extremeMv_ = millivolts_;
   }
@@ -98,30 +101,58 @@ void BatteryMonitor::update(uint16_t millivolts, uint32_t nowMs) {
     full_ = false;
   }
 
+  updatePercent(nowMs, firstReading);
+
   countSamples(criticalSamples_, !externalPower_ && millivolts_ <= kCriticalMv);
   countSamples(overVoltageSamples_, millivolts_ >= kOverVoltageMv);
 }
 
-uint8_t BatteryMonitor::percent() const {
-  if (full()) {
-    return 100;
+void BatteryMonitor::updatePercent(uint32_t nowMs, bool reset) {
+  if (reset) {
+    slowMvX16_ = millivolts_ * 16UL;
+    shownPercent_ = estimatePercent();
+    percentChangedMs_ = nowMs;
+    return;
   }
 
+  const int32_t difference = static_cast<int32_t>(millivolts_ * 16UL) - static_cast<int32_t>(slowMvX16_);
+  slowMvX16_ += difference / 32;
+
+  if (full()) {
+    shownPercent_ = 100;
+    percentChangedMs_ = nowMs;
+    return;
+  }
+
+  // The voltage moves with Wi-Fi and screen load, so follow it in one direction and at a limited rate.
+  const uint8_t estimate = estimatePercent();
+  const uint32_t elapsed = nowMs - percentChangedMs_;
+  if (externalPower_ && estimate > shownPercent_ && elapsed >= kPercentRiseIntervalMs) {
+    ++shownPercent_;
+    percentChangedMs_ = nowMs;
+  } else if (!externalPower_ && estimate < shownPercent_ && elapsed >= kPercentDropIntervalMs) {
+    --shownPercent_;
+    percentChangedMs_ = nowMs;
+  }
+}
+
+uint8_t BatteryMonitor::estimatePercent() const {
+  const uint16_t millivolts = slowMvX16_ / 16 - (charging_ ? kChargeRiseMv : 0);
   uint8_t result = 100;
-  if (millivolts_ <= kCurve[0].millivolts) {
+  if (millivolts <= kCurve[0].millivolts) {
     result = 0;
   } else {
     for (size_t i = 1; i < kCurveSize; ++i) {
-      if (millivolts_ < kCurve[i].millivolts) {
+      if (millivolts < kCurve[i].millivolts) {
         const CurvePoint &low = kCurve[i - 1];
         const CurvePoint &high = kCurve[i];
-        result = low.percent + static_cast<uint32_t>(millivolts_ - low.millivolts) *
+        result = low.percent + static_cast<uint32_t>(millivolts - low.millivolts) *
                                    (high.percent - low.percent) / (high.millivolts - low.millivolts);
         break;
       }
     }
   }
 
-  // Charging raises the terminal voltage, so reserve 100% for a completed charge.
+  // Reserve 100% on external power for a completed charge.
   return externalPower_ && result > 99 ? 99 : result;
 }

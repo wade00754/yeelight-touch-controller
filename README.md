@@ -19,7 +19,7 @@ An Arduino project that controls a Yeelight on the local network using the circu
 | --- | --- |
 | White / amber Wi-Fi icon | Connected / connected with a weak signal (below -75 dBm) |
 | Red Wi-Fi icon with a cross | Disconnected |
-| Battery icon and percentage | Approximate charge based on battery voltage |
+| Battery icon and percentage | Approximate charge based on battery voltage. To avoid flicker, it only falls on battery (at most 1% per minute) and only rises on USB power |
 | White battery level | Running on battery at 30% or above |
 | Yellow battery level | Running on battery below 30% |
 | Green battery level | Estimated to be on USB power |
