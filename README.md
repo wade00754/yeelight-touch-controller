@@ -8,11 +8,42 @@ An Arduino project that controls a Yeelight on the local network using the circu
 - Swipe up to increase brightness or down to decrease it, from 1% to 100%. A vertical displacement of at least 24 pixels, no smaller than the horizontal displacement, starts a brightness gesture. Brightness changes by 1% per 2 pixels relative to the gesture's starting position.
 - A yellow fill and percentage indicate brightness. When off, the screen shows `OFF` and preserves the brightness level as a dark amber fill. Swiping while off does not adjust brightness.
 - After 5 seconds without touch input, the backlight turns off and the LCD enters sleep. A wake-up tap also toggles the light.
+- A status bar shows Wi-Fi state, battery percentage, and estimated charging state. See [Battery](#battery).
 - The ESP32, touch input, and Wi-Fi continue running. This is display sleep, not ESP32 Light Sleep or Deep Sleep. Turning off the display does not turn off the light.
+
+## Battery
+
+### Status bar
+
+| Display | Meaning |
+| --- | --- |
+| White / amber Wi-Fi icon | Connected / connected with a weak signal (below -75 dBm) |
+| Red Wi-Fi icon with a cross | Disconnected |
+| Battery icon and percentage | Approximate charge based on battery voltage |
+| White battery level | Running on battery at 30% or above |
+| Yellow battery level | Running on battery below 30% |
+| Green battery level | Estimated to be on USB power |
+| USB icon | No battery voltage detected |
+| `Low battery` | 15% or below on battery |
+| `Full, unplug` | On USB power, and either at least 4.15 V for 30 minutes or the voltage has settled after charging |
+| `Unplug USB` | At least 4.30 V for about 10 seconds; stop charging and check the battery |
+
+**Charging state is an estimate.** The [board schematic](https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.28/ESP32-S3-Touch-LCD-1.28-Sch.pdf) leaves the charger's `STAT` pin unconnected and does not route USB VBUS to a GPIO. Only battery voltage is measurable, through a 200K/100K divider on GPIO1. The firmware infers USB power from voltage jumps and from how much the voltage sags when the display wakes: the battery sags noticeably only when it powers the board. The indicator is therefore rechecked at each display wake. It can be wrong between startup and the first wake, or if USB is unplugged while the display stays on. The thresholds were measured on one board and battery; another battery may need different `kBatterySagMv` and `kExternalSagMv` values in `BatteryMonitor.h`. With USB connected and no battery fitted, the charger output may look like a battery.
+
+### Overcharge protection
+
+**Charge termination is handled by the charger IC, not the firmware.** The schematic shows an ETA6098. According to its [V1.1 datasheet](http://www.eta-semi.com/wp-content/uploads/2022/03/ETA6098_V1.1.pdf), it:
+
+- Limits the battery to 4.20 V (4.16 V minimum, 4.24 V maximum).
+- Stops charging when the current falls to about 130 mA.
+- Restarts when the battery falls 160 mV below the 4.2 V end-of-charge voltage, about 4.04 V.
+- Reduces charge current when the chip reaches 85 °C and shuts down at 150 °C. This is the chip's temperature, not the battery's.
+
+The datasheet does not mention a charge safety timer or battery temperature sensing. On an unmodified board no GPIO controls the charger, so the firmware only shows the warnings above while the display is on. Use a 3.7 V (4.2 V maximum) lithium battery with a built-in protection board. The schematic sets the charge current to about **1 A**, so check that the battery is rated to accept it.
 
 ## Hardware
 
-The [Waveshare product documentation](https://docs.waveshare.net/ESP32-S3-Touch-LCD-1.28/) identifies an ESP32-S3 board with 16 MB Flash, 2 MB PSRAM, and a 1.28-inch, 240 × 240 circular LCD. It uses a GC9A01A display controller and CST816S capacitive touch controller. The onboard QMI8658 IMU and battery features are not used by this sketch. Connect the board to a computer with a USB Type-C data cable for development.
+The [Waveshare product documentation](https://docs.waveshare.net/ESP32-S3-Touch-LCD-1.28/) identifies an ESP32-S3 board with 16 MB Flash, 2 MB PSRAM, and a 1.28-inch, 240 × 240 circular LCD. It uses a GC9A01A display controller and CST816S capacitive touch controller. The onboard QMI8658 IMU is not used by this sketch. Connect the board to a computer with a USB Type-C data cable for development.
 
 The following assignments come from this sketch and the Waveshare `Setup207_GC9A01.h` configuration. These are onboard connections; no external display wiring is required.
 
@@ -24,6 +55,7 @@ The following assignments come from this sketch and the Waveshare `Setup207_GC9A
 | MISO defined in the TFT setup | 12 |
 | Touch SDA / SCL | 6 / 7 |
 | Touch RST / IRQ | 13 / 5 |
+| Battery voltage (200K/100K divider) | 1 |
 
 The bundled touch driver uses I2C address `0x15` and is initialized as `CST816S touch(6, 7, 13, 5)`.
 
@@ -58,6 +90,7 @@ Ensure the active `lv_conf.h` contains these settings:
 ```cpp
 #define LV_COLOR_DEPTH 16
 #define LV_COLOR_16_SWAP 0
+#define LV_FONT_MONTSERRAT_16 1
 #define LV_FONT_MONTSERRAT_28 1
 #define LV_TICK_CUSTOM 0
 ```
@@ -186,7 +219,8 @@ Normal command responses and light notifications are printed to Serial Monitor b
 
 | File | Purpose |
 | --- | --- |
-| `yeelight-touch-controller.ino` | LVGL UI, gestures, display sleep, Wi-Fi, and light control |
+| `yeelight-touch-controller.ino` | LVGL UI, gestures, status bar, Wi-Fi, and light control |
+| `BatteryMonitor.h` / `BatteryMonitor.cpp` | Battery percentage, charging estimate, and alarm thresholds |
 | `CST816S.h` / `CST816S.cpp` | Bundled touch driver |
 | `secrets.example.h` | Configuration template with example IP and default preferences |
 | `secrets.h` | Local Wi-Fi credentials, light address, and preferences; excluded from Git |
@@ -198,7 +232,7 @@ Normal command responses and light notifications are printed to Serial Monitor b
 | --- | --- |
 | Missing `secrets.h` | Create the local configuration file from the template |
 | Undefined `TFT_BL`, blank screen, or incorrect display output | Confirm TFT_eSPI selects only the correct Waveshare setup |
-| Undefined `lv_font_montserrat_28` | Enable the font in the active `lv_conf.h` |
+| Undefined `lv_font_montserrat_16` or `lv_font_montserrat_28` | Enable the font in the active `lv_conf.h` |
 | LVGL type or API compilation errors | Check that LVGL 8.3.10 and matching libraries are selected |
 | Upload failure or missing COM port | Check the data cable, CH343 USB-to-UART driver, and selected port; use the documented BOOT/RESET procedure if download mode is needed |
 | Repeated `[WIFI]` reconnection messages | Check credentials, 2.4 GHz Wi-Fi availability, and signal strength |

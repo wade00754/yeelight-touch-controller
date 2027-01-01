@@ -11,6 +11,9 @@
 #include <esp_timer.h>
 #include <lvgl.h>
 
+#include <algorithm>
+
+#include "BatteryMonitor.h"
 #include "CST816S.h"
 #include "secrets.h"
 
@@ -20,6 +23,8 @@ constexpr uint16_t kScreenWidth = 240;
 constexpr uint16_t kScreenHeight = 240;
 constexpr uint32_t kLvglTickPeriodMs = 2;
 constexpr uint8_t kTouchIrqPin = 5;
+constexpr uint8_t kBatteryAdcPin = 1;
+constexpr uint32_t kBatteryDividerRatio = 3;  // 200K / 100K from the battery to GPIO1.
 constexpr uint8_t kDisplaySleepInCommand = 0x10;
 constexpr uint8_t kDisplaySleepOutCommand = 0x11;
 constexpr uint8_t kDisplayOffCommand = 0x28;
@@ -29,6 +34,12 @@ constexpr uint32_t kWifiReconnectIntervalMs = 5000;
 constexpr uint32_t kLightReconnectIntervalMs = 1500;
 constexpr int32_t kLightConnectTimeoutMs = 300;
 constexpr uint32_t kBrightnessCommandIntervalMs = 100;
+
+constexpr uint32_t kBatterySampleIntervalMs = 1000;
+constexpr int8_t kWeakWifiRssi = -75;
+constexpr int16_t kBatteryFillWidth = 22;
+constexpr uint8_t kLowBatteryPercent = 15;     // Shows the warning message.
+constexpr uint8_t kYellowBatteryPercent = 30;  // The battery icon turns yellow below this.
 
 struct LightState {
   bool power;
@@ -52,9 +63,16 @@ uint32_t lastLightConnectAttemptMs = 0;
 uint32_t lastBrightnessCommandMs = 0;
 bool powerCommandPending = false;
 bool brightnessCommandPending = false;
+BatteryMonitor battery;
+uint32_t lastBatterySampleMs = 0;
 
 lv_obj_t *brightnessFill = nullptr;
 lv_obj_t *brightnessLabel = nullptr;
+lv_obj_t *wifiLabel = nullptr;
+lv_obj_t *batteryLabel = nullptr;
+lv_obj_t *batteryIcon = nullptr;
+lv_obj_t *batteryFill = nullptr;
+lv_obj_t *warningLabel = nullptr;
 
 struct TouchGestureState {
   bool active;
@@ -71,6 +89,8 @@ void setLightBrightness(uint8_t brightness);
 void renderLightState();
 void handleTouchEvent(int16_t x, int16_t y, uint8_t event);
 void wakeScreen();
+void renderStatus();
+uint16_t readSteadyBatteryMillivolts();
 
 void displayFlush(lv_disp_drv_t *displayDriver, const lv_area_t *area, lv_color_t *colorPixels) {
   const uint32_t width = area->x2 - area->x1 + 1;
@@ -325,11 +345,14 @@ void setScreenAwake(bool awake) {
 }
 
 void wakeScreen() {
+  const uint16_t unloadedMv = readSteadyBatteryMillivolts();
   display.writecommand(kDisplaySleepOutCommand);
   delay(120);
   display.writecommand(kDisplayOnCommand);
   delay(20);
   setScreenAwake(true);
+  battery.reportLoadSag(unloadedMv - readSteadyBatteryMillivolts());
+  renderStatus();
   lv_obj_invalidate(lv_scr_act());
   Serial.println("[POWER] Screen awake; Wi-Fi remained connected");
 }
@@ -346,6 +369,48 @@ void turnOffScreen() {
   display.writecommand(kDisplaySleepInCommand);
   delay(5);
   Serial.println("[POWER] Screen off; ESP32, Wi-Fi and Yeelight connection remain active");
+}
+
+uint16_t readBatteryMillivolts() {
+  uint32_t total = 0;
+  for (uint8_t i = 0; i < 16; ++i) {
+    total += analogReadMilliVolts(kBatteryAdcPin);
+  }
+  return static_cast<uint16_t>(total * kBatteryDividerRatio / 16);
+}
+
+// Median of readings spread over about 20 ms, which rejects brief Wi-Fi transmission sags.
+uint16_t readSteadyBatteryMillivolts() {
+  constexpr uint8_t kReadings = 5;
+  uint16_t readings[kReadings];
+  for (uint8_t i = 0; i < kReadings; ++i) {
+    if (i > 0) {
+      delay(5);
+    }
+    readings[i] = readBatteryMillivolts();
+  }
+  std::sort(readings, readings + kReadings);
+  return readings[kReadings / 2];
+}
+
+void servicePower() {
+  const uint32_t now = millis();
+  if (static_cast<uint32_t>(now - lastBatterySampleMs) >= kBatterySampleIntervalMs) {
+    lastBatterySampleMs = now;
+    const bool hadExternalPower = battery.externalPower();
+    battery.update(readBatteryMillivolts(), now);
+    if (battery.externalPower() != hadExternalPower) {
+      Serial.printf("[BATTERY] %u mV, external power %s (estimated)\n", battery.millivolts(),
+                    battery.externalPower() ? "connected" : "disconnected");
+    }
+    if (screenAwake) {
+      renderStatus();
+    }
+  }
+
+  if (screenAwake && static_cast<uint32_t>(millis() - lastInteractionMs) >= kScreenTimeoutMs) {
+    turnOffScreen();
+  }
 }
 
 void updateBrightnessFromSwipe(int16_t x, int16_t y) {
@@ -432,6 +497,122 @@ void renderLightState() {
 
 }
 
+// Skips unchanged values so the periodic status update does not redraw the screen.
+void setLabel(lv_obj_t *label, const char *text, uint32_t color) {
+  if (strcmp(lv_label_get_text(label), text) != 0) {
+    lv_label_set_text(label, text);
+  }
+  const lv_color_t newColor = lv_color_hex(color);
+  if (lv_obj_get_style_text_color(label, LV_PART_MAIN).full != newColor.full) {
+    lv_obj_set_style_text_color(label, newColor, LV_PART_MAIN);
+  }
+}
+
+void setHidden(lv_obj_t *object, bool hidden) {
+  if (lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN) == hidden) {
+    return;
+  }
+  if (hidden) {
+    lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_clear_flag(object, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+void setBatteryFill(uint8_t percent, uint32_t color) {
+  const lv_coord_t width = map(percent, 0, 100, 2, kBatteryFillWidth);
+  if (lv_obj_get_style_width(batteryFill, LV_PART_MAIN) != width) {
+    lv_obj_set_width(batteryFill, width);
+  }
+  const lv_color_t newColor = lv_color_hex(color);
+  if (lv_obj_get_style_bg_color(batteryFill, LV_PART_MAIN).full != newColor.full) {
+    lv_obj_set_style_bg_color(batteryFill, newColor, LV_PART_MAIN);
+  }
+}
+
+void renderStatus() {
+  constexpr uint32_t kNormal = 0xF2F4F7;
+  constexpr uint32_t kGood = 0x4ADE80;
+  constexpr uint32_t kCaution = 0xFBBF24;
+  constexpr uint32_t kBad = 0xF87171;
+
+  if (WiFi.status() != WL_CONNECTED) {
+    setLabel(wifiLabel, LV_SYMBOL_WIFI LV_SYMBOL_CLOSE, kBad);
+  } else {
+    setLabel(wifiLabel, LV_SYMBOL_WIFI, WiFi.RSSI() < kWeakWifiRssi ? kCaution : kNormal);
+  }
+
+  setHidden(batteryIcon, !battery.present());
+  if (!battery.present()) {
+    setLabel(batteryLabel, LV_SYMBOL_USB, kNormal);
+  } else {
+    const uint8_t percent = battery.percent();
+    char text[8];
+    snprintf(text, sizeof(text), "%u%%", percent);
+    setLabel(batteryLabel, text, kNormal);
+
+    // Only the inside of the battery changes color: green on USB power, yellow when low.
+    setBatteryFill(percent, battery.externalPower()           ? 0x34C759
+                            : percent < kYellowBatteryPercent ? 0xFFCC00
+                                                              : kNormal);
+  }
+
+  const char *warning = nullptr;
+  uint32_t warningColor = kBad;
+  if (battery.overVoltage()) {
+    warning = LV_SYMBOL_WARNING " Unplug USB";
+  } else if (battery.full()) {
+    warning = LV_SYMBOL_OK " Full, unplug";
+    warningColor = kGood;
+  } else if (battery.present() && !battery.externalPower() && battery.percent() <= kLowBatteryPercent) {
+    warning = LV_SYMBOL_WARNING " Low battery";
+  }
+  if (warning != nullptr) {
+    setLabel(warningLabel, warning, warningColor);
+  }
+  setHidden(warningLabel, warning == nullptr);
+}
+
+// A dark rounded background keeps status text readable over the yellow brightness fill.
+void stylePill(lv_obj_t *object) {
+  lv_obj_set_style_bg_color(object, lv_color_hex(0x11151D), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(object, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_radius(object, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+  lv_obj_set_style_pad_hor(object, 10, LV_PART_MAIN);
+  lv_obj_set_style_pad_ver(object, 4, LV_PART_MAIN);
+  lv_obj_set_style_text_font(object, &lv_font_montserrat_16, LV_PART_MAIN);
+}
+
+// Draws an iOS-style battery: a gray outline and terminal around a colored level.
+void createBatteryIcon(lv_obj_t *parent) {
+  batteryIcon = lv_obj_create(parent);
+  lv_obj_remove_style_all(batteryIcon);
+  lv_obj_set_size(batteryIcon, kBatteryFillWidth + 9, 14);
+
+  lv_obj_t *body = lv_obj_create(batteryIcon);
+  lv_obj_remove_style_all(body);
+  lv_obj_set_size(body, kBatteryFillWidth + 6, 14);
+  lv_obj_set_style_radius(body, 5, LV_PART_MAIN);
+  lv_obj_set_style_border_width(body, 1, LV_PART_MAIN);
+  lv_obj_set_style_border_color(body, lv_color_hex(0x8E8E93), LV_PART_MAIN);
+  lv_obj_set_style_border_opa(body, LV_OPA_COVER, LV_PART_MAIN);
+
+  batteryFill = lv_obj_create(body);
+  lv_obj_remove_style_all(batteryFill);
+  lv_obj_set_size(batteryFill, 2, 8);
+  lv_obj_set_style_radius(batteryFill, 2, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(batteryFill, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_align(batteryFill, LV_ALIGN_LEFT_MID, 2, 0);
+
+  lv_obj_t *terminal = lv_obj_create(batteryIcon);
+  lv_obj_remove_style_all(terminal);
+  lv_obj_set_size(terminal, 2, 5);
+  lv_obj_set_style_radius(terminal, 1, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(terminal, lv_color_hex(0x8E8E93), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(terminal, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_align(terminal, LV_ALIGN_LEFT_MID, kBatteryFillWidth + 7, 0);
+}
+
 void createUserInterface() {
   lv_obj_t *screen = lv_scr_act();
   lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
@@ -450,7 +631,25 @@ void createUserInterface() {
   lv_obj_set_style_text_opa(brightnessLabel, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_center(brightnessLabel);
 
+  lv_obj_t *statusBar = lv_obj_create(screen);
+  lv_obj_remove_style_all(statusBar);
+  stylePill(statusBar);
+  lv_obj_set_size(statusBar, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(statusBar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(statusBar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(statusBar, 7, LV_PART_MAIN);
+  lv_obj_align(statusBar, LV_ALIGN_TOP_MID, 0, 30);
+  wifiLabel = lv_label_create(statusBar);
+  batteryLabel = lv_label_create(statusBar);
+  createBatteryIcon(statusBar);
+
+  warningLabel = lv_label_create(screen);
+  stylePill(warningLabel);
+  lv_obj_align(warningLabel, LV_ALIGN_BOTTOM_MID, 0, -36);
+  lv_obj_add_flag(warningLabel, LV_OBJ_FLAG_HIDDEN);
+
   renderLightState();
+  renderStatus();
 }
 
 void initializeLvglDrivers() {
@@ -492,22 +691,32 @@ void setup() {
   Serial.println();
   Serial.println("ESP32-S3 Yeelight LAN Controller");
 
+  const uint16_t batteryMv = readBatteryMillivolts();
+  Serial.printf("[BATTERY] %u mV at startup\n", batteryMv);
+  battery.update(batteryMv, millis());
+
   lv_init();
 
   display.begin();
   display.setRotation(0);
   pinMode(TFT_BL, OUTPUT);
-  setScreenAwake(true);
   touch.begin();
 
   initializeLvglDrivers();
   createUserInterface();
   startLvglTickTimer();
+  lv_refr_now(nullptr);  // Show the UI before the blocking Wi-Fi connection.
+  setScreenAwake(true);
 
   connectToWiFi();
-  if (syncLightStateFromBulb()) {
-    renderLightState();
-  }
+  syncLightStateFromBulb();
+  // Readings before Wi-Fi starts can be about 50 mV high, which would look like a voltage drop later.
+  battery = BatteryMonitor();
+  battery.update(readSteadyBatteryMillivolts(), millis());
+  renderLightState();
+  renderStatus();
+  touch.available();  // Discard touches made while connecting.
+  lastInteractionMs = millis();
 
   Serial.printf("[LIGHT] Ready. Power: %s, brightness: %u%%\n",
                 lightState.power ? "ON" : "OFF", lightState.brightness);
@@ -516,10 +725,7 @@ void setup() {
 void loop() {
   lv_timer_handler();
   serviceLightControl();
-
-  if (screenAwake && static_cast<uint32_t>(millis() - lastInteractionMs) >= kScreenTimeoutMs) {
-    turnOffScreen();
-  }
+  servicePower();
 
   delay(5);
 }
